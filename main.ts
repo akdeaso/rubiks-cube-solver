@@ -574,6 +574,7 @@ function handoff(d1: number, last: number, cp: number): void {
       if (isSolved(applyMoves(target, sol))) {
         best = sol.length;
         bestSol = sol;
+        gains++;
         slack = best - 1 - curD1;
         if (best < curD1 + 2) abort = true;
       }
@@ -583,6 +584,7 @@ function handoff(d1: number, last: number, cp: number): void {
   }
 }
 
+let gains = 0; // improvements found since the caller last reset it
 let slack = 0; // phase-2 moves a new solution may still use: best - 1 - curD1
 const IS_QUARTER = new Uint8Array(18);
 for (const m of QUARTERS) IS_QUARTER[m] = 1;
@@ -734,7 +736,7 @@ function rootOf(c: Cubie): Root {
 }
 
 // A cube's search state: every phase-1 length up to `done` is exhausted, and orientations 0..part-1 of the next one.
-interface Job { id: string; c: Cubie; roots: Root[]; best: number; sol: number[]; done: number; part: number; gained: boolean }
+interface Job { id: string; c: Cubie; roots: Root[]; best: number; sol: number[]; done: number; part: number; gained: boolean; deep: number[] }
 const proven = (j: Job) => j.best <= j.done + 2; // nothing shorter is left once phase-1 length `done` is exhausted
 
 /** The job's next orientation of its next phase-1 length; false when the work limit cut it short. */
@@ -780,7 +782,7 @@ for (const id of readdirSync(I).sort()) {
   const inv = inverse(c);
   const roots: Root[] = [];
   for (let a = 0; a < 3; a++) for (const x of [c, inv]) roots.push(rootOf(mul(mul(ROTI[a], x), ROTS[a])));
-  jobs.push({ id, c, roots, best: isSolved(c) ? 0 : INF, sol: [], done: -1, part: 0, gained: false });
+  jobs.push({ id, c, roots, best: isSolved(c) ? 0 : INF, sol: [], done: -1, part: 0, gained: false, deep: [] });
 }
 // pass 0: a first answer for every cube, written before any long search (the only search with no work limit)
 for (const j of jobs) {
@@ -799,18 +801,27 @@ for (const j of jobs) {
 // to the cube that looks most improvable: a longer answer first (worth two orientations per move of length), fewer
 // orientations already tried at this depth first, and a cube that pass 2 has already shortened ahead of its peers.
 //
-// Two phases (heuristic-search skill: time policy -- allocate a shared budget across depths by measured part cost,
-// cap an expensive part, reserve deadline slack). Phase A is the v3 round-robin at depth 14, but it stops once
-// only the reserve is left; a part picked before the threshold may overshoot into the reserve by at most one slice.
-// Phase B spends the reserve one cube at a time at depth 15, orientations in order, each capped at one slice:
-// a depth-15 orientation costs ~160M units whole, so an uncapped part would eat the reserve and its siblings
-// would never get a turn; a slice bounds that tail while still reaching improvements that sit early in an
-// orientation's enumeration (the depth-15 search is depth-first, so an improving solution whose phase-1 prefix
-// comes early in the move order is found inside the first slice). Advancing a job to depth 15 abandons its
-// untried depth-14 orientations: the reserve is spent deeper, where the remaining gains are.
+// Two phases. Phase A is the round-robin at depth 14; it stops once only the reserve is left (a part picked before
+// the threshold may overshoot into the reserve by at most one slice). Phase B spends the reserve at depth 15 and
+// beyond, where one orientation costs ~160M units whole and so can only be sampled: a slice is the first
+// P2_SLICE units of an orientation's depth-first enumeration.
+//
+// Phase B is a variable neighborhood search over the allocation (variable-neighborhood-search skill,
+// hajibabaie/combinatorial-optimization-skills, MIT) -- not over the cube search, which stays exhaustive and
+// deterministic inside each part. The incumbent is the best answer per cube; the neighborhoods are the deep parts
+// (cube, depth, orientation), each tried at most once and remembered with its outcome; the descent list is ordered
+// cheapest first (the complete depth-14 parts of phase A before the depth-15 slices, depth 16 only after a cube's
+// six depth-15 slices); the stopping rule is the work budget, never the clock, and nothing is random.
+// The neighborhood change step is the skill's: an improvement recenters (k <- 1) -- the bound tightens at once and
+// the rest of the slice searches around the new incumbent, and if that recentered search improves the cube again
+// the cube keeps the turn for its next orientation, for as long as improvements keep coming; a slice (or recentered
+// remainder) that comes back empty moves on (k <- k + 1) to the next cube in the diversification order: longest
+// answer first, fewest deep slices so far first. v7 instead stayed on one cube until the reserve ran out, so only
+// the first 19-move cube was ever sampled at depth 15; and its slice of 30M was two slices' worth: on the practice
+// set every improvement found in 18 depth-15 slices sat in the first 18M units, most of them in the first 13M.
 const urgency = (j: Job) => 2 * j.best - j.part + (j.gained ? 4 : 0);
 const P2_RESERVE = 59e6; // work units held back for the depth-15 search (phase B)
-const P2_SLICE = 30e6; // most work one deep part may take before the next orientation gets a turn
+const P2_SLICE = 15e6; // most work one deep part may take: four slices to the reserve
 while (work < TOTAL_WORK - P2_RESERVE) {
   let j: Job | null = null;
   for (const x of jobs) if (!proven(x) && x.done < MAX_D1 && (j === null || urgency(x) > urgency(j))) j = x;
@@ -822,24 +833,28 @@ while (work < TOTAL_WORK - P2_RESERVE) {
   if (DEBUG) console.error(j.id, 'pass 2:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu());
   if (!ok) break;
 }
-// phase B: deepen one cube at a time at depth 15 (done is advanced, abandoning untried depth-14 orientations).
+// phase B: variable neighborhood search over the deep parts (advancing a job to depth 15 abandons its untried
+// depth-14 orientations: the reserve is spent deeper).
 for (const x of jobs) if (!proven(x) && x.done < 14) { x.done = 14; x.part = 0; }
-let deep: Job | null = null;
+const CUT_EMPTY = 1, CUT_GAIN = 2, COMPLETE = 3; // a deep part's outcome, kept in Job.deep; absent = untried
+const partKey = (x: Job) => (x.done - 14) * 6 + x.part; // the job's next deep part
+const open = (x: Job) => !proven(x) && x.done < MAX_D1 && x.deep[partKey(x)] === undefined;
+const order = (x: Job) => 2 * x.best - x.deep.length; // diversification: longest answer, then least sampled
+let center: Job | null = null; // the cube the search is centered on after an improvement, if any
+let k = 1; // neighborhoods tried since the last improvement
 while (work < TOTAL_WORK) {
-  if (deep === null || proven(deep) || deep.done >= MAX_D1) {
-    deep = null;
-    for (const x of jobs) if (!proven(x) && x.done < MAX_D1 && (deep === null || urgency(x) > urgency(deep))) deep = x;
-    if (deep === null) break;
-  }
-  const j = deep;
-  const before = j.best;
+  let j: Job | null = center !== null && open(center) ? center : null; // k = 1: stay on the improved cube
+  if (j === null) for (const x of jobs) if (open(x) && (j === null || order(x) > order(j))) j = x;
+  if (j === null) break;
+  const key = partKey(j), w0 = work;
+  gains = 0;
   const ok = runPart(j, Math.min(work + P2_SLICE, TOTAL_WORK));
-  if (j.best < before) j.gained = true;
+  j.deep[key] = ok ? COMPLETE : gains > 0 ? CUT_GAIN : CUT_EMPTY; // never sliced again, whatever the outcome
+  if (!ok && !proven(j) && ++j.part === 6) { j.done++; j.part = 0; }
   write(j);
-  if (DEBUG) console.error(j.id, 'deep:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu(), ok ? 'done' : 'sliced');
-  if (!ok) {
-    // slice exhausted: the orientation is only partly searched; move to the next one of the same cube.
-    if (++j.part === 6) { j.done++; j.part = 0; }
-  }
+  if (DEBUG) console.error(j.id, 'deep: k', k, 'part', key, 'gains', gains, '->', j.best, 'moves, cost', work - w0, 'work', work, 'cpu', cpu(), ok ? 'complete' : 'cut');
+  // neighborhood change. One gain: the rest of this slice was already the search recentered on the new incumbent
+  // and it came back empty. A second gain in the same slice: improvements keep coming, so the cube keeps the turn.
+  if (gains > 1) { center = j; k = 1; } else { center = null; k = gains > 0 ? 1 : k + 1; }
 }
 if (DEBUG) console.error('rss MB', (process.memoryUsage().rss / 1048576) | 0, 'cpu', cpu());
