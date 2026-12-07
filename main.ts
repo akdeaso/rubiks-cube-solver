@@ -4,16 +4,17 @@
 // A solution with phase-1 length d1 is found once length d1 is exhausted, so after length D in all orientations any
 // solution not found is longer than D + 1, which also proves short answers optimal.
 //
-// Everything is built at startup (about 4 s): move tables, the phase-2 pruning tables, and, reduced by the 16
+// Everything is built at startup (a few seconds): move tables, the phase-2 pruning tables, and, reduced by the 16
 // symmetries of the U-D axis, the exact phase-1 distance up to 8 and the corners' distance from solved.
 // The search is budgeted in work units, never by the clock, so every run of the program answers the same.
-// The phase-1 bound is the exact distance to the phase-2 group, stored to depth 10: B10 is a bitset of the
-// (flip-slice class, twist) states within 10 moves (B9/B8/H7 cover <= 9 / <= 8 / <= 7 with move masks).
-// Extending the bound from 8 to 10 follows the branch-and-bound skill
+// The phase-1 bound is the exact distance to the phase-2 group, stored to depth 9: B9 is a bitset of the
+// (flip-slice class, twist) states within 9 moves (B8/H7 cover <= 8 / <= 7 with move masks).
+// Extending the bound from 8 to 9 follows the branch-and-bound skill
 // (hajibabaie/combinatorial-optimization-skills): bound strength is the whole game -- each exact level prunes
-// the widest unpruned level of the tree, and the bound costs one bitset load per child at that level. B10 is
-// built by a streaming scan (the depth-9 states are exactly B9 minus B8, enumerated class by class), so no
-// 26M-entry frontier is ever materialised.
+// the widest unpruned level of the tree, and the bound costs one bitset load per child at that level. A tenth
+// level (B10) was tried and dropped: it pruned almost nothing (pass 1 79.9M units with B9 alone vs 80M with
+// B10) while its streaming build cost ~11 s -- and on the server that pushed the run past the 60 s wall
+// (v7 timed out server-side at 60.0 s despite 37.5 s locally), so the r1 = 10 level is unpruned instead.
 //
 // The cubie model (corner and edge numbering, the six face turns, the facelet order) is the kit's cube.mjs, which
 // derives from cubejs (MIT); see NOTICE.
@@ -355,7 +356,6 @@ const fsInfo = new Int32Array(N_FS);
 const N_P1 = FSK.reps.length * N_TW;
 const B8 = new Uint8Array((N_P1 >> 3) + 1);
 const B9 = new Uint8Array((N_P1 >> 3) + 1); // the entries at exact phase-1 distance <= 9
-const B10 = new Uint8Array((N_P1 >> 3) + 1); // the entries at exact phase-1 distance <= 10
 const B7 = new Uint8Array((N_P1 >> 3) + 1); // the entries at distance <= 7: a cheap test ahead of the H7 probe
 const H7_BITS = 21;
 const EMPTY = 0xffffffff;
@@ -369,7 +369,6 @@ function hashPut(h: Uint32Array, bits: number, key: number, depth: number): void
 function buildP1(): void {
   const { cls, sym, reps, stab } = FSK;
   const mark = (j: number, depth: number) => {
-    B10[j >> 3] |= 1 << (j & 7);
     B9[j >> 3] |= 1 << (j & 7);
     if (depth <= 8) B8[j >> 3] |= 1 << (j & 7);
     if (depth <= 7) { hashPut(H7, H7_BITS, j, depth); B7[j >> 3] |= 1 << (j & 7); }
@@ -407,7 +406,7 @@ function buildP1(): void {
   // One more level, for the bound only: every child of a depth-8 entry is within 9 of the phase-2 group.
   // No frontier is kept for depth 10 here. The stabiliser equivalents ARE marked, exactly as in the
   // main loop: a table index is canonical only up to the stabiliser's action on the twist, so a state
-  // within 9 can be queried under any of its stabiliser images and all of them must be in B9 (and B10).
+  // within 9 can be queried under any of its stabiliser images and all of them must be in B9.
   // The depth-8 frontier is counting-sorted by class first: entries of one class share a flip-slice
   // representative, so the per-move (child class, symmetry) pairs are computed once per class and the B9
   // writes for one class land on a handful of hot cache lines instead of scattering over the table.
@@ -442,47 +441,10 @@ function buildP1(): void {
           const b2 = twConj[bb[m] + twM[b18 + m]];
           const j = jb[m] + b2;
           B9[j >> 3] |= 1 << (j & 7);
-          B10[j >> 3] |= 1 << (j & 7);
           const st = sb[m];
           if (st !== 1) for (let u = 1; u < 16; u++) if ((st >> u) & 1) {
             const j2 = jb[m] + twConj[u * N_TW + b2];
             B9[j2 >> 3] |= 1 << (j2 & 7);
-            B10[j2 >> 3] |= 1 << (j2 & 7);
-          }
-        }
-      }
-    }
-  }
-  // One more level still: every child of a depth-9 entry is within 10 of the phase-2 group. The depth-9
-  // states are exactly B9 minus B8, enumerated class by class in a streaming scan -- no 26M-entry frontier
-  // is materialised (that would cost ~104 MB). The per-class hoisting is the same as in the B9 block above.
-  {
-    const nC = reps.length;
-    const jb = new Int32Array(18), bb = new Int32Array(18), sb = new Uint16Array(18);
-    for (let c = 0; c < nC; c++) {
-      const a = reps[c];
-      const f = (a / 495) | 0, sl = a - f * 495;
-      for (let m = 0; m < 18; m++) {
-        const a2 = flM[f * 18 + m] * 495 + slM[sl * 18 + m];
-        const c2 = cls[a2];
-        jb[m] = c2 * N_TW;
-        bb[m] = sym[a2] * N_TW;
-        sb[m] = stab[c2];
-      }
-      const base = c * N_TW;
-      for (let b = 0; b < N_TW; b++) {
-        const j = base + b;
-        if (((B9[j >> 3] >> (j & 7)) & 1) === 0) continue;
-        if ((B8[j >> 3] >> (j & 7)) & 1) continue; // depth <= 8: its children are already in B9, hence B10
-        const b18 = b * 18;
-        for (let m = 0; m < 18; m++) {
-          const b2 = twConj[bb[m] + twM[b18 + m]];
-          const j2 = jb[m] + b2;
-          B10[j2 >> 3] |= 1 << (j2 & 7);
-          const st = sb[m];
-          if (st !== 1) for (let u = 1; u < 16; u++) if ((st >> u) & 1) {
-            const j3 = jb[m] + twConj[u * N_TW + b2];
-            B10[j3 >> 3] |= 1 << (j3 & 7);
           }
         }
       }
@@ -670,7 +632,9 @@ function p1(tw: number, fl: number, sl: number, cp: number, rem: number, d: numb
   if ((work += 15) > limit) { abort = true; return; }
   const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18, cp18 = cp * 18;
   if (r1 === 10) {
-    // two levels earlier than the B8 test: a child must be within 10 of the phase-2 group (B10, exact to 10).
+    // No exact bound reaches 10 (B10 was dropped: it pruned almost nothing for ~11 s of build, and the
+    // server run timed out at the 60 s wall), so this level is unpruned like r1 > 10 -- but the H7 slot
+    // and symmetry are still computed for the child, as in the B9 level below.
     for (let m = 0; m < 18; m++) {
       const face = (m / 3) | 0;
       if (face === last || face === last - 3) continue;
@@ -679,7 +643,6 @@ function p1(tw: number, fl: number, sl: number, cp: number, rem: number, d: numb
       const info = fsInfo[fs];
       const csym = info & 15;
       const j = (info >> 4) * 2187 + twConj[csym * 2187 + nt];
-      if (((B10[j >> 3] >> (j & 7)) & 1) === 0) continue;
       const nc = cpM[cp18 + m];
       path[d] = m;
       if (valid > d) valid = d;
