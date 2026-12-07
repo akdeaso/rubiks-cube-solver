@@ -7,6 +7,13 @@
 // Everything is built at startup (about 4 s): move tables, the phase-2 pruning tables, and, reduced by the 16
 // symmetries of the U-D axis, the exact phase-1 distance up to 8 and the corners' distance from solved.
 // The search is budgeted in work units, never by the clock, so every run of the program answers the same.
+// The phase-1 bound is the exact distance to the phase-2 group, stored to depth 10: B10 is a bitset of the
+// (flip-slice class, twist) states within 10 moves (B9/B8/H7 cover <= 9 / <= 8 / <= 7 with move masks).
+// Extending the bound from 8 to 10 follows the branch-and-bound skill
+// (hajibabaie/combinatorial-optimization-skills): bound strength is the whole game -- each exact level prunes
+// the widest unpruned level of the tree, and the bound costs one bitset load per child at that level. B10 is
+// built by a streaming scan (the depth-9 states are exactly B9 minus B8, enumerated class by class), so no
+// 26M-entry frontier is ever materialised.
 //
 // The cubie model (corner and edge numbering, the six face turns, the facelet order) is the kit's cube.mjs, which
 // derives from cubejs (MIT); see NOTICE.
@@ -347,6 +354,8 @@ const fsInfo = new Int32Array(N_FS);
 // B8 a bitset of the entries at distance <= 8, H7 a hash map of those <= 7 to their distance.
 const N_P1 = FSK.reps.length * N_TW;
 const B8 = new Uint8Array((N_P1 >> 3) + 1);
+const B9 = new Uint8Array((N_P1 >> 3) + 1); // the entries at exact phase-1 distance <= 9
+const B10 = new Uint8Array((N_P1 >> 3) + 1); // the entries at exact phase-1 distance <= 10
 const B7 = new Uint8Array((N_P1 >> 3) + 1); // the entries at distance <= 7: a cheap test ahead of the H7 probe
 const H7_BITS = 21;
 const EMPTY = 0xffffffff;
@@ -360,7 +369,9 @@ function hashPut(h: Uint32Array, bits: number, key: number, depth: number): void
 function buildP1(): void {
   const { cls, sym, reps, stab } = FSK;
   const mark = (j: number, depth: number) => {
-    B8[j >> 3] |= 1 << (j & 7);
+    B10[j >> 3] |= 1 << (j & 7);
+    B9[j >> 3] |= 1 << (j & 7);
+    if (depth <= 8) B8[j >> 3] |= 1 << (j & 7);
     if (depth <= 7) { hashPut(H7, H7_BITS, j, depth); B7[j >> 3] |= 1 << (j & 7); }
   };
   const j0 = cls[SL0] * N_TW;
@@ -380,7 +391,7 @@ function buildP1(): void {
         const j = c2 * N_TW + b2;
         if ((B8[j >> 3] >> (j & 7)) & 1) continue;
         mark(j, depth + 1);
-        if (depth < 7) {
+        if (depth < 8) {
           if (cnt === next.length) { const g = new Int32Array(cnt * 2); g.set(next); next = g; }
           next[cnt++] = j;
         }
@@ -392,6 +403,90 @@ function buildP1(): void {
       }
     }
     frontier = next.subarray(0, cnt);
+  }
+  // One more level, for the bound only: every child of a depth-8 entry is within 9 of the phase-2 group.
+  // No frontier is kept for depth 10 here. The stabiliser equivalents ARE marked, exactly as in the
+  // main loop: a table index is canonical only up to the stabiliser's action on the twist, so a state
+  // within 9 can be queried under any of its stabiliser images and all of them must be in B9 (and B10).
+  // The depth-8 frontier is counting-sorted by class first: entries of one class share a flip-slice
+  // representative, so the per-move (child class, symmetry) pairs are computed once per class and the B9
+  // writes for one class land on a handful of hot cache lines instead of scattering over the table.
+  {
+    const nC = reps.length;
+    const counts = new Int32Array(nC);
+    for (let q = 0; q < frontier.length; q++) counts[(frontier[q] / N_TW) | 0]++;
+    const offs = new Int32Array(nC + 1);
+    for (let c = 0; c < nC; c++) offs[c + 1] = offs[c] + counts[c];
+    const sorted = new Int32Array(frontier.length);
+    const fill = offs.slice(0, nC);
+    for (let q = 0; q < frontier.length; q++) {
+      const i = frontier[q];
+      sorted[fill[(i / N_TW) | 0]++] = i;
+    }
+    const jb = new Int32Array(18), bb = new Int32Array(18), sb = new Uint16Array(18);
+    for (let c = 0; c < nC; c++) {
+      const lo = offs[c], hi = offs[c + 1];
+      if (lo === hi) continue;
+      const a = reps[c];
+      const f = (a / 495) | 0, sl = a - f * 495;
+      for (let m = 0; m < 18; m++) {
+        const a2 = flM[f * 18 + m] * 495 + slM[sl * 18 + m];
+        const c2 = cls[a2];
+        jb[m] = c2 * N_TW;
+        bb[m] = sym[a2] * N_TW;
+        sb[m] = stab[c2];
+      }
+      for (let q = lo; q < hi; q++) {
+        const b18 = (sorted[q] - c * N_TW) * 18;
+        for (let m = 0; m < 18; m++) {
+          const b2 = twConj[bb[m] + twM[b18 + m]];
+          const j = jb[m] + b2;
+          B9[j >> 3] |= 1 << (j & 7);
+          B10[j >> 3] |= 1 << (j & 7);
+          const st = sb[m];
+          if (st !== 1) for (let u = 1; u < 16; u++) if ((st >> u) & 1) {
+            const j2 = jb[m] + twConj[u * N_TW + b2];
+            B9[j2 >> 3] |= 1 << (j2 & 7);
+            B10[j2 >> 3] |= 1 << (j2 & 7);
+          }
+        }
+      }
+    }
+  }
+  // One more level still: every child of a depth-9 entry is within 10 of the phase-2 group. The depth-9
+  // states are exactly B9 minus B8, enumerated class by class in a streaming scan -- no 26M-entry frontier
+  // is materialised (that would cost ~104 MB). The per-class hoisting is the same as in the B9 block above.
+  {
+    const nC = reps.length;
+    const jb = new Int32Array(18), bb = new Int32Array(18), sb = new Uint16Array(18);
+    for (let c = 0; c < nC; c++) {
+      const a = reps[c];
+      const f = (a / 495) | 0, sl = a - f * 495;
+      for (let m = 0; m < 18; m++) {
+        const a2 = flM[f * 18 + m] * 495 + slM[sl * 18 + m];
+        const c2 = cls[a2];
+        jb[m] = c2 * N_TW;
+        bb[m] = sym[a2] * N_TW;
+        sb[m] = stab[c2];
+      }
+      const base = c * N_TW;
+      for (let b = 0; b < N_TW; b++) {
+        const j = base + b;
+        if (((B9[j >> 3] >> (j & 7)) & 1) === 0) continue;
+        if ((B8[j >> 3] >> (j & 7)) & 1) continue; // depth <= 8: its children are already in B9, hence B10
+        const b18 = b * 18;
+        for (let m = 0; m < 18; m++) {
+          const b2 = twConj[bb[m] + twM[b18 + m]];
+          const j2 = jb[m] + b2;
+          B10[j2 >> 3] |= 1 << (j2 & 7);
+          const st = sb[m];
+          if (st !== 1) for (let u = 1; u < 16; u++) if ((st >> u) & 1) {
+            const j3 = jb[m] + twConj[u * N_TW + b2];
+            B10[j3 >> 3] |= 1 << (j3 & 7);
+          }
+        }
+      }
+    }
   }
 }
 buildP1();
@@ -574,6 +669,45 @@ function p1(tw: number, fl: number, sl: number, cp: number, rem: number, d: numb
   // 8 or more from the phase-2 group as far as is known, so rem >= 8
   if ((work += 15) > limit) { abort = true; return; }
   const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18, cp18 = cp * 18;
+  if (r1 === 10) {
+    // two levels earlier than the B8 test: a child must be within 10 of the phase-2 group (B10, exact to 10).
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === last || face === last - 3) continue;
+      const nt = twM[tw18 + m];
+      const fs = flM[fl18 + m] * 495 + slM[sl18 + m];
+      const info = fsInfo[fs];
+      const csym = info & 15;
+      const j = (info >> 4) * 2187 + twConj[csym * 2187 + nt];
+      if (((B10[j >> 3] >> (j & 7)) & 1) === 0) continue;
+      const nc = cpM[cp18 + m];
+      path[d] = m;
+      if (valid > d) valid = d;
+      p1(nt, flM[fl18 + m], slM[sl18 + m], nc, 10, d + 1, face, find7(j), csym);
+      if (abort) return;
+    }
+    return;
+  }
+  if (r1 === 9) {
+    // one level earlier than the B8 test: a child must be within 9 of the phase-2 group (B9, exact to 9).
+    // A child outside B9 needs at least 10 moves to reach the group and cannot finish in the 9 remaining.
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === last || face === last - 3) continue;
+      const nt = twM[tw18 + m];
+      const fs = flM[fl18 + m] * 495 + slM[sl18 + m];
+      const info = fsInfo[fs];
+      const csym = info & 15;
+      const j = (info >> 4) * 2187 + twConj[csym * 2187 + nt];
+      if (((B9[j >> 3] >> (j & 7)) & 1) === 0) continue;
+      const nc = cpM[cp18 + m];
+      path[d] = m;
+      if (valid > d) valid = d;
+      p1(nt, flM[fl18 + m], slM[sl18 + m], nc, 9, d + 1, face, find7(j), csym);
+      if (abort) return;
+    }
+    return;
+  }
   if (r1 > 8) {
     // nothing can be pruned this far from the end: the children's distances are not even looked up
     for (let m = 0; m < 18; m++) {
@@ -701,16 +835,48 @@ for (const j of jobs) {
 // pass 2: deeper, one orientation of one cube at a time, until the rest of the budget is spent. The next part goes
 // to the cube that looks most improvable: a longer answer first (worth two orientations per move of length), fewer
 // orientations already tried at this depth first, and a cube that pass 2 has already shortened ahead of its peers.
+//
+// Two phases (heuristic-search skill: time policy -- allocate a shared budget across depths by measured part cost,
+// cap an expensive part, reserve deadline slack). Phase A is the v3 round-robin at depth 14, but it stops once
+// only the reserve is left; a part picked before the threshold may overshoot into the reserve by at most one slice.
+// Phase B spends the reserve one cube at a time at depth 15, orientations in order, each capped at one slice:
+// a depth-15 orientation costs ~160M units whole, so an uncapped part would eat the reserve and its siblings
+// would never get a turn; a slice bounds that tail while still reaching improvements that sit early in an
+// orientation's enumeration (the depth-15 search is depth-first, so an improving solution whose phase-1 prefix
+// comes early in the move order is found inside the first slice). Advancing a job to depth 15 abandons its
+// untried depth-14 orientations: the reserve is spent deeper, where the remaining gains are.
 const urgency = (j: Job) => 2 * j.best - j.part + (j.gained ? 4 : 0);
-while (work < TOTAL_WORK) {
+const P2_RESERVE = 59e6; // work units held back for the depth-15 search (phase B)
+const P2_SLICE = 30e6; // most work one deep part may take before the next orientation gets a turn
+while (work < TOTAL_WORK - P2_RESERVE) {
   let j: Job | null = null;
   for (const x of jobs) if (!proven(x) && x.done < MAX_D1 && (j === null || urgency(x) > urgency(j))) j = x;
   if (j === null) break;
   const before = j.best;
-  const ok = runPart(j, TOTAL_WORK);
+  const ok = runPart(j, TOTAL_WORK - P2_RESERVE + P2_SLICE);
   if (j.best < before) j.gained = true;
   write(j);
   if (DEBUG) console.error(j.id, 'pass 2:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu());
   if (!ok) break;
+}
+// phase B: deepen one cube at a time at depth 15 (done is advanced, abandoning untried depth-14 orientations).
+for (const x of jobs) if (!proven(x) && x.done < 14) { x.done = 14; x.part = 0; }
+let deep: Job | null = null;
+while (work < TOTAL_WORK) {
+  if (deep === null || proven(deep) || deep.done >= MAX_D1) {
+    deep = null;
+    for (const x of jobs) if (!proven(x) && x.done < MAX_D1 && (deep === null || urgency(x) > urgency(deep))) deep = x;
+    if (deep === null) break;
+  }
+  const j = deep;
+  const before = j.best;
+  const ok = runPart(j, Math.min(work + P2_SLICE, TOTAL_WORK));
+  if (j.best < before) j.gained = true;
+  write(j);
+  if (DEBUG) console.error(j.id, 'deep:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu(), ok ? 'done' : 'sliced');
+  if (!ok) {
+    // slice exhausted: the orientation is only partly searched; move to the next one of the same cube.
+    if (++j.part === 6) { j.done++; j.part = 0; }
+  }
 }
 if (DEBUG) console.error('rss MB', (process.memoryUsage().rss / 1048576) | 0, 'cpu', cpu());
