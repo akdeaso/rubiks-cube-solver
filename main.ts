@@ -15,7 +15,7 @@ import { join } from 'node:path';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Budget (deterministic), in work units: one unit is about one child position examined in either phase.
-const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 165e6); // all the search of a run (10 cubes)
+const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 240e6); // all the search of a run (10 cubes)
 const PASS1_DEPTH = 13; // pass 1, every cube: all phase-1 lengths up to this, exhaustively ...
 const PASS1_CAP = 25e6; // ... or until this much work on the cube
 const P2_CAP = 11; // longest phase 2 tried while a cube has no solution yet
@@ -614,7 +614,7 @@ function rootOf(c: Cubie): Root {
 }
 
 // A cube's search state: every phase-1 length up to `done` is exhausted, and orientations 0..part-1 of the next one.
-interface Job { id: string; c: Cubie; roots: Root[]; best: number; sol: number[]; done: number; part: number }
+interface Job { id: string; c: Cubie; roots: Root[]; best: number; sol: number[]; done: number; part: number; gained: boolean }
 const proven = (j: Job) => j.best <= j.done + 2; // nothing shorter is left once phase-1 length `done` is exhausted
 
 /** The job's next orientation of its next phase-1 length; false when the work limit cut it short. */
@@ -660,7 +660,7 @@ for (const id of readdirSync(I).sort()) {
   const inv = inverse(c);
   const roots: Root[] = [];
   for (let a = 0; a < 3; a++) for (const x of [c, inv]) roots.push(rootOf(mul(mul(ROTI[a], x), ROTS[a])));
-  jobs.push({ id, c, roots, best: isSolved(c) ? 0 : INF, sol: [], done: -1, part: 0 });
+  jobs.push({ id, c, roots, best: isSolved(c) ? 0 : INF, sol: [], done: -1, part: 0, gained: false });
 }
 // pass 0: a first answer for every cube, written before any long search (the only search with no work limit)
 for (const j of jobs) {
@@ -675,17 +675,19 @@ for (const j of jobs) {
   write(j);
   if (DEBUG) console.error(j.id, 'pass 1:', j.best, 'moves, depth', j.done, 'work', work, 'cpu', cpu());
 }
-// pass 2: deeper, one orientation of one cube at a time, the cubes with the longest answers first in every round,
-// until the rest of the budget is spent
-deeper: while (work < TOTAL_WORK) {
-  const order = jobs.filter((j) => !proven(j) && j.done < MAX_D1).sort((a, b) => b.best - a.best || (a.id < b.id ? -1 : 1));
-  if (order.length === 0) break;
-  for (const j of order) {
-    if (proven(j)) continue;
-    const ok = runPart(j, TOTAL_WORK);
-    write(j);
-    if (DEBUG) console.error(j.id, 'pass 2:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu());
-    if (!ok) break deeper;
-  }
+// pass 2: deeper, one orientation of one cube at a time, until the rest of the budget is spent. The next part goes
+// to the cube that looks most improvable: a longer answer first (worth two orientations per move of length), fewer
+// orientations already tried at this depth first, and a cube that pass 2 has already shortened ahead of its peers.
+const urgency = (j: Job) => 2 * j.best - j.part + (j.gained ? 4 : 0);
+while (work < TOTAL_WORK) {
+  let j: Job | null = null;
+  for (const x of jobs) if (!proven(x) && x.done < MAX_D1 && (j === null || urgency(x) > urgency(j))) j = x;
+  if (j === null) break;
+  const before = j.best;
+  const ok = runPart(j, TOTAL_WORK);
+  if (j.best < before) j.gained = true;
+  write(j);
+  if (DEBUG) console.error(j.id, 'pass 2:', j.best, 'moves, depth', j.done, 'part', j.part, 'work', work, 'cpu', cpu());
+  if (!ok) break;
 }
 if (DEBUG) console.error('rss MB', (process.memoryUsage().rss / 1048576) | 0, 'cpu', cpu());
