@@ -1,0 +1,9 @@
+This entry's cube model (the corner and edge numbering, the six face turns as cubie permutations and
+orientation changes, and the facelet order of the 54-letter string) follows the competition kit's
+program/generator/subject/cube.mjs, which is make.fun's port of cubejs 1.3.2's src/cube.coffee (MIT):
+
+  Copyright (c) 2013-2017 Petri Lehtinen <petri@digip.org>
+  Copyright (c) 2018 Ludovic Fernandez
+
+The search itself is Herbert Kociemba's two-phase algorithm (https://kociemba.org/cube.htm), written from scratch
+for this entry: coordinates, move tables, symmetry reduction and pruning tables are all generated at startup.
