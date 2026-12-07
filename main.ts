@@ -15,9 +15,10 @@ import { join } from 'node:path';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Budget (deterministic), in work units: one unit is about one child position examined in either phase.
-const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 240e6); // all the search of a run (10 cubes)
+const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 226e6); // all the search of a run (10 cubes)
 const PASS1_DEPTH = 13; // pass 1, every cube: all phase-1 lengths up to this, exhaustively ...
 const PASS1_CAP = 25e6; // ... or until this much work on the cube
+const SHORT = 16; // a cube answered in this few moves skips the last length of pass 1: it is rarely improvable
 const P2_CAP = 11; // longest phase 2 tried while a cube has no solution yet
 const MAX_D1 = 20;
 // ---------------------------------------------------------------------------------------------------------------
@@ -237,7 +238,6 @@ function pruneTable(na: number, nb: number, ma: Uint16Array, mb: Uint16Array, nm
   }
   return t;
 }
-const TS = pruneTable(N_TW, N_SL, twM, slM, 18, 0, SL0);
 const CS = pruneTable(N_CP, N_SP, cpM2, spM, 10, 0, 0);
 const ES = pruneTable(N_UD, N_SP, udM, spM, 10, 0, 0);
 
@@ -347,6 +347,7 @@ const fsInfo = new Int32Array(N_FS);
 // B8 a bitset of the entries at distance <= 8, H7 a hash map of those <= 7 to their distance.
 const N_P1 = FSK.reps.length * N_TW;
 const B8 = new Uint8Array((N_P1 >> 3) + 1);
+const B7 = new Uint8Array((N_P1 >> 3) + 1); // the entries at distance <= 7: a cheap test ahead of the H7 probe
 const H7_BITS = 21;
 const EMPTY = 0xffffffff;
 const H7 = new Uint32Array(1 << H7_BITS).fill(EMPTY);
@@ -360,7 +361,7 @@ function buildP1(): void {
   const { cls, sym, reps, stab } = FSK;
   const mark = (j: number, depth: number) => {
     B8[j >> 3] |= 1 << (j & 7);
-    if (depth <= 7) hashPut(H7, H7_BITS, j, depth);
+    if (depth <= 7) { hashPut(H7, H7_BITS, j, depth); B7[j >> 3] |= 1 << (j & 7); }
   };
   const j0 = cls[SL0] * N_TW;
   mark(j0, 0);
@@ -424,8 +425,9 @@ function fillMasks(slot: number, tw: number, fl: number, sl: number, sym: number
   const k = H7[slot] & 15;
   let down = 0, keep = 0;
   for (let m = 0; m < 18; m++) {
-    const c = probe7(flM[fl * 18 + m] * 495 + slM[sl * 18 + m], twM[tw * 18 + m]);
-    if (c < 0) continue;
+    const j = canon(flM[fl * 18 + m] * 495 + slM[sl * 18 + m], twM[tw * 18 + m]);
+    if (((B7[j >> 3] >> (j & 7)) & 1) === 0) continue;
+    const c = find7(j);
     const kc = H7[c] & 15;
     if (kc === k - 1) down |= 1 << SIG[sym * 18 + m]; else if (kc === k) keep |= 1 << SIG[sym * 18 + m];
   }
@@ -571,6 +573,7 @@ function p1(tw: number, fl: number, sl: number, cp: number, rem: number, d: numb
   }
   // 8 or more from the phase-2 group as far as is known, so rem >= 8
   if ((work += 15) > limit) { abort = true; return; }
+  const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18, cp18 = cp * 18;
   if (r1 > 8) {
     // nothing can be pruned this far from the end: the children's distances are not even looked up
     for (let m = 0; m < 18; m++) {
@@ -578,27 +581,47 @@ function p1(tw: number, fl: number, sl: number, cp: number, rem: number, d: numb
       if (face === last || face === last - 3) continue;
       path[d] = m;
       if (valid > d) valid = d;
-      p1(twM[tw * 18 + m], flM[fl * 18 + m], slM[sl * 18 + m], cpM[cp * 18 + m], r1, d + 1, face, -1, 0);
+      p1(twM[tw18 + m], flM[fl18 + m], slM[sl18 + m], cpM[cp18 + m], r1, d + 1, face, -1, 0);
       if (abort) return;
     }
     return;
   }
+  if (r1 === 8) {
+    // the first level that can be pruned: a child must be within 8 of the phase-2 group
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (face === last || face === last - 3) continue;
+      const nt = twM[tw18 + m];
+      const fs = flM[fl18 + m] * 495 + slM[sl18 + m];
+      const info = fsInfo[fs];
+      const csym = info & 15;
+      const j = (info >> 4) * 2187 + twConj[csym * 2187 + nt];
+      if (((B8[j >> 3] >> (j & 7)) & 1) === 0) continue;
+      const nc = cpM[cp18 + m];
+      if (slack === 0 && CD[cpCls[nc] * 2187 + twConj[cpSym[nc] * 2187 + nt]] > 8) continue;
+      path[d] = m;
+      if (valid > d) valid = d;
+      p1(nt, flM[fl18 + m], slM[sl18 + m], nc, 8, d + 1, face, find7(j), csym);
+      if (abort) return;
+    }
+    return;
+  }
+  // exactly 8 away with 8 moves to go: only the moves that step nearer survive
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === last || face === last - 3) continue;
-    const nt = twM[tw * 18 + m], ns = slM[sl * 18 + m];
-    if (TS[nt * 495 + ns] > r1) continue;
-    const nf = flM[fl * 18 + m];
-    const j = canon(nf * 495 + ns, nt);
-    const csym = gSym;
-    if (r1 === 8 && ((B8[j >> 3] >> (j & 7)) & 1) === 0) continue;
+    const nt = twM[tw18 + m];
+    const fs = flM[fl18 + m] * 495 + slM[sl18 + m];
+    const info = fsInfo[fs];
+    const csym = info & 15;
+    const j = (info >> 4) * 2187 + twConj[csym * 2187 + nt];
+    if (((B7[j >> 3] >> (j & 7)) & 1) === 0) continue;
     const cs = find7(j);
-    if (cs < 0 && r1 < 8) continue;
-    const nc = cpM[cp * 18 + m];
+    const nc = cpM[cp18 + m];
     if (r1 + slack <= 8 && CD[cpCls[nc] * 2187 + twConj[cpSym[nc] * 2187 + nt]] > r1 + slack) continue;
     path[d] = m;
     if (valid > d) valid = d;
-    p1(nt, nf, ns, nc, r1, d + 1, face, cs, csym);
+    p1(nt, flM[fl18 + m], slM[sl18 + m], nc, r1, d + 1, face, cs, csym);
     if (abort) return;
   }
 }
@@ -671,7 +694,7 @@ for (const j of jobs) {
 work = 0;
 for (const j of jobs) {
   const cap = Math.min(TOTAL_WORK, work + PASS1_CAP);
-  while (j.done < PASS1_DEPTH && !proven(j) && runPart(j, cap));
+  while ((j.done < PASS1_DEPTH - 1 || j.done < PASS1_DEPTH && j.best > SHORT) && !proven(j) && runPart(j, cap));
   write(j);
   if (DEBUG) console.error(j.id, 'pass 1:', j.best, 'moves, depth', j.done, 'work', work, 'cpu', cpu());
 }
