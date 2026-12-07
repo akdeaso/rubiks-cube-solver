@@ -15,7 +15,7 @@ import { join } from 'node:path';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Budget (deterministic), in work units: one unit is about one child position examined in either phase.
-const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 190e6); // all the search of a run (10 cubes)
+const TOTAL_WORK = Number(process.env.RUBIK_WORK ?? 165e6); // all the search of a run (10 cubes)
 const PASS1_DEPTH = 13; // pass 1, every cube: all phase-1 lengths up to this, exhaustively ...
 const PASS1_CAP = 25e6; // ... or until this much work on the cube
 const P2_CAP = 11; // longest phase 2 tried while a cube has no solution yet
